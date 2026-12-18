@@ -79,18 +79,23 @@ public final class RelationSortKey {
                                   Serializer serializer) {
         if (encoded == null || encoded.isEmpty() || !supports(type)) return null;
         final long[] sortKey = type.getSortKey();
+        final Class<?>[] dataTypes = new Class<?>[sortKey.length];
+        for (int i = 0; i < sortKey.length; i++) {
+            dataTypes[i] = types.getExistingPropertyKey(sortKey[i]).dataType();
+        }
         final Object[] values = new Object[sortKey.length];
         try {
             final byte[] bytes = HEX.decode(encoded);
             if (bytes.length > MAX_ENCODED_BYTES) return null;
             final ReadBuffer in = new StaticArrayBuffer(bytes).asReadBuffer();
             for (int i = 0; i < sortKey.length; i++) {
-                final PropertyKey key = types.getExistingPropertyKey(sortKey[i]);
-                values[i] = serializer.readObjectByteOrder(in, key.dataType());
+                values[i] = serializer.readObjectByteOrder(in, dataTypes[i]);
                 if (values[i] == null) return null;
             }
             return in.hasRemaining() ? null : values;
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | AssertionError e) {
+            // Bytes which are not those of the sort-key values: the serializers read them into an exception, or into
+            // an assertion where assertions are enabled
             return null;
         }
     }

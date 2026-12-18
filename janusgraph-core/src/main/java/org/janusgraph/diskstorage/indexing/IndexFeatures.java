@@ -119,8 +119,10 @@ public class IndexFeatures {
         return supportsOrderingListProperty;
     }
 
-    // Whether the index can store IndexProvider.EDGE_SORT_KEY_FIELD as a retrieval-only field of edge documents and
-    // return it with each hit of IndexProvider.queryHits
+    /**
+     * Whether the index can store {@link IndexProvider#EDGE_SORT_KEY_FIELD} as a retrieval-only field of edge
+     * documents and return it with each hit of {@code IndexProvider.queryHits}.
+     */
     public boolean supportsEdgeSortKeyField() {
         return supportsEdgeSortKeyField;
     }

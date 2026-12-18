@@ -15,10 +15,12 @@
 package org.janusgraph.diskstorage.es;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import org.apache.commons.io.IOUtils;
 import org.apache.http.HttpHost;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpDelete;
+import org.apache.http.client.methods.HttpPost;
 import org.apache.http.client.methods.HttpPut;
 import org.apache.http.client.methods.HttpRequestBase;
 import org.apache.http.client.utils.URIBuilder;
@@ -30,6 +32,7 @@ import org.apache.tinkerpop.shaded.jackson.core.type.TypeReference;
 import org.apache.tinkerpop.shaded.jackson.databind.ObjectMapper;
 import org.janusgraph.core.Cardinality;
 import org.janusgraph.core.JanusGraph;
+import org.janusgraph.core.JanusGraphException;
 import org.janusgraph.core.JanusGraphFactory;
 import org.janusgraph.core.attribute.Cmp;
 import org.janusgraph.core.attribute.Text;
@@ -37,6 +40,7 @@ import org.janusgraph.core.schema.Mapping;
 import org.janusgraph.diskstorage.BackendException;
 import org.janusgraph.diskstorage.BaseTransactionConfig;
 import org.janusgraph.diskstorage.PermanentBackendException;
+import org.janusgraph.diskstorage.TemporaryBackendException;
 import org.janusgraph.diskstorage.configuration.BasicConfiguration;
 import org.janusgraph.diskstorage.configuration.Configuration;
 import org.janusgraph.diskstorage.configuration.ModifiableConfiguration;
@@ -56,16 +60,16 @@ import org.janusgraph.diskstorage.indexing.StandardKeyInformation;
 import org.janusgraph.diskstorage.util.StandardBaseTransactionConfig;
 import org.janusgraph.diskstorage.util.time.TimestampProviders;
 import org.janusgraph.graphdb.configuration.GraphDatabaseConfiguration;
+import org.janusgraph.graphdb.database.index.IndexInfoRetriever;
 import org.janusgraph.graphdb.internal.Order;
 import org.janusgraph.graphdb.query.condition.PredicateCondition;
 import org.janusgraph.util.system.ConfigurationUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.janusgraph.graphdb.database.index.IndexInfoRetriever;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.testcontainers.junit.jupiter.Container;
@@ -86,11 +90,11 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.janusgraph.diskstorage.es.ElasticSearchIndex.ALLOW_MAPPING_UPDATE;
-import static org.janusgraph.graphdb.configuration.GraphDatabaseConfiguration.INDEX_STORE_EDGE_SORT_KEY;
 import static org.janusgraph.diskstorage.es.ElasticSearchIndex.USE_EXTERNAL_MAPPINGS;
 import static org.janusgraph.diskstorage.es.ElasticSearchIndex.USE_MAPPING_FOR_ES7;
 import static org.janusgraph.graphdb.configuration.GraphDatabaseConfiguration.INDEX_HOSTS;
 import static org.janusgraph.graphdb.configuration.GraphDatabaseConfiguration.INDEX_PORT;
+import static org.janusgraph.graphdb.configuration.GraphDatabaseConfiguration.INDEX_STORE_EDGE_SORT_KEY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -383,6 +387,186 @@ public class ElasticsearchConfigTest {
             }
         } finally {
             idx.close();
+        }
+    }
+
+    // A store whose name is an alias of the index which holds its documents, as it is after the index was rebuilt
+    // under another name, answers a request for its mapping under the name of that index. The sort-key field is
+    // mapped and written all the same, rather than every write of the store failing on the lookup of its mapping
+    @Test
+    public void testSortKeyFieldOfAStoreBehindAnAlias() throws Exception {
+        final String storeName = "aliased_store";
+        final String indexBehindTheAlias = "janusgraph_" + storeName + "_v2";
+        final Configuration indexConfig = esr
+            .setConfiguration(GraphDatabaseConfiguration.buildGraphConfiguration(), INDEX_NAME)
+            .set(INDEX_STORE_EDGE_SORT_KEY, true, INDEX_NAME)
+            .restrictTo(INDEX_NAME);
+        final IndexProvider idx = open(indexConfig);
+        try {
+            final Map<String, Object> typeMapping = Collections.singletonMap("properties",
+                Collections.singletonMap(IndexProviderTest.TIME, Collections.singletonMap("type", "long")));
+            executeRequestWithStringEntity(idx, indexBehindTheAlias, Collections.singletonMap("mappings",
+                isMappingUsed(idx) ? Collections.singletonMap(storeName, typeMapping) : typeMapping));
+            final HttpPost alias = new HttpPost("_aliases");
+            alias.setHeader("Content-Type", "application/json");
+            alias.setEntity(new StringEntity(objectMapper.writeValueAsString(Collections.singletonMap("actions",
+                Collections.singletonList(Collections.singletonMap("add", ImmutableMap.of(
+                    "index", indexBehindTheAlias, "alias", "janusgraph_" + storeName))))), StandardCharsets.UTF_8));
+            try (CloseableHttpResponse response = httpClient.execute(host, alias)) {
+                assertEquals(200, response.getStatusLine().getStatusCode(), EntityUtils.toString(response.getEntity()));
+            }
+
+            final Map<String, KeyInformation> keys = new HashMap<>(IndexProviderTest.getMapping(idx.getFeatures(),
+                ANALYZER_ENGLISH, ANALYZER_KEYWORD, preferredGeoShapeMapping()));
+            keys.put(IndexProvider.EDGE_SORT_KEY_FIELD, IndexInfoRetriever.EDGE_SORT_KEY_INFORMATION);
+            final KeyInformation.IndexRetriever indexRetriever = IndexProviderTest.getIndexRetriever(keys);
+            final BaseTransactionConfig txConfig = StandardBaseTransactionConfig.of(TimestampProviders.MILLI);
+            final Duration maxWrite = Duration.ofMillis(2000L);
+            IndexTransaction itx = new IndexTransaction(idx, indexRetriever, txConfig, maxWrite);
+            itx.add(storeName, "doc", new IndexEntry(IndexProviderTest.TIME, 1L), true);
+            itx.add(storeName, "doc", new IndexEntry(IndexProvider.EDGE_SORT_KEY_FIELD, "0a0b"), true);
+            itx.commit();
+            try (ElasticSearchClient client = ElasticSearchSetup.REST_CLIENT.connect(indexConfig).getClient()) {
+                final Object sortKeyField = client.getMapping("janusgraph_" + storeName, storeName).getProperties()
+                    .get(IndexProvider.EDGE_SORT_KEY_FIELD);
+                assertTrue(sortKeyField instanceof Map, String.valueOf(sortKeyField));
+                assertEquals("keyword", ((Map<?, ?>) sortKeyField).get("type"));
+                assertEquals(false, ((Map<?, ?>) sortKeyField).get("index"));
+            }
+
+            itx = new IndexTransaction(idx, indexRetriever, txConfig, maxWrite);
+            try {
+                final List<IndexHit> hits = itx.queryHits(new IndexQuery(storeName,
+                    PredicateCondition.of(IndexProviderTest.TIME, Cmp.EQUAL, 1L)), true).collect(Collectors.toList());
+                assertEquals(Collections.singletonList(new IndexHit("doc", "0a0b")), hits);
+            } finally {
+                itx.rollback();
+            }
+        } finally {
+            idx.close();
+        }
+    }
+
+    // Where Elasticsearch refuses to map the sort-key field, as it refuses an index at its limit of fields or an
+    // instance whose user may not change mappings, the edge documents are written without the field, rather than
+    // every write of the store failing on a mapping which none of them needs
+    @Test
+    public void testSortKeyFieldWhichElasticsearchRefusesToMap() throws Exception {
+        final String storeName = "full_mapping";
+        final Configuration indexConfig = esr
+            .setConfiguration(GraphDatabaseConfiguration.buildGraphConfiguration(), INDEX_NAME)
+            .set(INDEX_STORE_EDGE_SORT_KEY, true, INDEX_NAME)
+            .restrictTo(INDEX_NAME);
+        final IndexProvider idx = open(indexConfig);
+        try {
+            createIndexOfTime(idx, storeName);
+            limitTotalFields(storeName, 1);
+            final KeyInformation.IndexRetriever indexRetriever = retrieverWithSortKeyField(idx);
+            final BaseTransactionConfig txConfig = StandardBaseTransactionConfig.of(TimestampProviders.MILLI);
+            final Duration maxWrite = Duration.ofMillis(2000L);
+            IndexTransaction itx = new IndexTransaction(idx, indexRetriever, txConfig, maxWrite);
+            itx.add(storeName, "doc", new IndexEntry(IndexProviderTest.TIME, 1L), true);
+            itx.add(storeName, "doc", new IndexEntry(IndexProvider.EDGE_SORT_KEY_FIELD, "0a0b"), true);
+            itx.commit();
+            //The store is decided: a second write neither fails nor maps the field, which the mapping would take now
+            limitTotalFields(storeName, 1000);
+            itx = new IndexTransaction(idx, indexRetriever, txConfig, maxWrite);
+            itx.add(storeName, "doc2", new IndexEntry(IndexProviderTest.TIME, 1L), true);
+            itx.add(storeName, "doc2", new IndexEntry(IndexProvider.EDGE_SORT_KEY_FIELD, "0c0d"), true);
+            itx.commit();
+            try (ElasticSearchClient client = ElasticSearchSetup.REST_CLIENT.connect(indexConfig).getClient()) {
+                final IndexMapping mapping = client.getMapping("janusgraph_" + storeName, storeName);
+                assertEquals(Collections.singleton(IndexProviderTest.TIME), mapping.getProperties().keySet());
+            }
+
+            final Map<String, String> expected = new HashMap<>();
+            expected.put("doc", null);
+            expected.put("doc2", null);
+            assertEquals(expected, sortKeysOfTime(idx, indexRetriever, storeName));
+        } finally {
+            idx.close();
+        }
+    }
+
+    // A failure to map the sort-key field which the instance reattempts is that of the write, which is reattempted
+    // and fails with it, rather than a reason to write the store without the field from then on: once the mapping
+    // takes the field, the next write maps it and the documents carry it
+    @Test
+    public void testSortKeyFieldWhichElasticsearchFailsToMapForAWhile() throws Exception {
+        final String storeName = "full_for_a_while";
+        final Configuration indexConfig = esr
+            .setConfiguration(GraphDatabaseConfiguration.buildGraphConfiguration(), INDEX_NAME)
+            .set(INDEX_STORE_EDGE_SORT_KEY, true, INDEX_NAME)
+            //The refusal of a mapping beyond the limit of fields, which this has reattempted, by the write alone
+            .set(ElasticSearchIndex.RETRY_ERROR_CODES, new String[]{"400"}, INDEX_NAME)
+            .set(ElasticSearchIndex.RETRY_LIMIT, 0, INDEX_NAME)
+            .restrictTo(INDEX_NAME);
+        final IndexProvider idx = open(indexConfig);
+        try {
+            createIndexOfTime(idx, storeName);
+            limitTotalFields(storeName, 1);
+            final KeyInformation.IndexRetriever indexRetriever = retrieverWithSortKeyField(idx);
+            final BaseTransactionConfig txConfig = StandardBaseTransactionConfig.of(TimestampProviders.MILLI);
+            final Duration maxWrite = Duration.ofMillis(2000L);
+            final IndexTransaction failing = new IndexTransaction(idx, indexRetriever, txConfig, maxWrite);
+            failing.add(storeName, "doc", new IndexEntry(IndexProviderTest.TIME, 1L), true);
+            failing.add(storeName, "doc", new IndexEntry(IndexProvider.EDGE_SORT_KEY_FIELD, "0a0b"), true);
+            final JanusGraphException failure = assertThrows(JanusGraphException.class, failing::commit);
+            assertTrue(failure.getCause() instanceof TemporaryBackendException, String.valueOf(failure.getCause()));
+            failing.rollback();
+            assertEquals(Collections.emptyMap(), sortKeysOfTime(idx, indexRetriever, storeName));
+
+            limitTotalFields(storeName, 1000);
+            final IndexTransaction itx = new IndexTransaction(idx, indexRetriever, txConfig, maxWrite);
+            itx.add(storeName, "doc", new IndexEntry(IndexProviderTest.TIME, 1L), true);
+            itx.add(storeName, "doc", new IndexEntry(IndexProvider.EDGE_SORT_KEY_FIELD, "0a0b"), true);
+            itx.commit();
+            assertEquals(Collections.singletonMap("doc", "0a0b"), sortKeysOfTime(idx, indexRetriever, storeName));
+        } finally {
+            idx.close();
+        }
+    }
+
+    // The Elasticsearch index of the store, which maps the time field alone
+    private void createIndexOfTime(IndexProvider idx, String storeName) throws Exception {
+        final Map<String, Object> typeMapping = Collections.singletonMap("properties",
+            Collections.singletonMap(IndexProviderTest.TIME, Collections.singletonMap("type", "long")));
+        executeRequestWithStringEntity(idx, "janusgraph_" + storeName, Collections.singletonMap("mappings",
+            isMappingUsed(idx) ? Collections.singletonMap(storeName, typeMapping) : typeMapping));
+    }
+
+    // Sets how many fields the mapping of the store's index may have. Set once the index exists, as Elasticsearch
+    // checks the limit when a mapping changes, and its versions differ in which fields they count
+    private void limitTotalFields(String storeName, int limit) throws Exception {
+        final HttpPut settings = new HttpPut("janusgraph_" + storeName + "/_settings");
+        settings.setHeader("Content-Type", "application/json");
+        settings.setEntity(new StringEntity(objectMapper.writeValueAsString(
+            Collections.singletonMap("index.mapping.total_fields.limit", limit)), StandardCharsets.UTF_8));
+        try (CloseableHttpResponse response = httpClient.execute(host, settings)) {
+            assertEquals(200, response.getStatusLine().getStatusCode(), EntityUtils.toString(response.getEntity()));
+        }
+    }
+
+    // The keys of the provider tests with the sort-key field, as the core describes it for an edge index
+    private KeyInformation.IndexRetriever retrieverWithSortKeyField(IndexProvider idx) {
+        final Map<String, KeyInformation> keys = new HashMap<>(IndexProviderTest.getMapping(idx.getFeatures(),
+            ANALYZER_ENGLISH, ANALYZER_KEYWORD, preferredGeoShapeMapping()));
+        keys.put(IndexProvider.EDGE_SORT_KEY_FIELD, IndexInfoRetriever.EDGE_SORT_KEY_INFORMATION);
+        return IndexProviderTest.getIndexRetriever(keys);
+    }
+
+    // The sort keys of the documents of the store whose time is 1, by document id
+    private Map<String, String> sortKeysOfTime(IndexProvider idx, KeyInformation.IndexRetriever indexRetriever,
+                                               String storeName) throws BackendException {
+        final IndexTransaction itx = new IndexTransaction(idx, indexRetriever,
+            StandardBaseTransactionConfig.of(TimestampProviders.MILLI), Duration.ofMillis(2000L));
+        try {
+            final Map<String, String> sortKeys = new HashMap<>();
+            itx.queryHits(new IndexQuery(storeName, PredicateCondition.of(IndexProviderTest.TIME, Cmp.EQUAL, 1L)), true)
+                .forEach(hit -> sortKeys.put(hit.getId(), hit.getSortKey()));
+            return sortKeys;
+        } finally {
+            itx.rollback();
         }
     }
 

@@ -908,10 +908,10 @@ public class ElasticSearchIndex implements IndexProvider {
         return entries.stream().filter(entry -> !EDGE_SORT_KEY_FIELD.equals(entry.field)).collect(Collectors.toList());
     }
 
-    //Decides, on the first write of the store by this instance, whether its documents carry EDGE_SORT_KEY_FIELD. Only
-    //edge stores can, and only when the option is enabled: the core describes the field for the stores of edge
-    //indexes alone, see IndexInfoRetriever. Each store is decided once, whether or not the write carries the field, so
-    //that no write looks through its entries for it
+    //Decides, on the first write of the store by this instance which finds out, whether its documents carry
+    //EDGE_SORT_KEY_FIELD. Only edge stores can, and only when the option is enabled: the core describes the field for
+    //the stores of edge indexes alone, see IndexInfoRetriever. Each store is decided once, whether or not the write
+    //carries the field, so that no write looks through its entries for it
     private void prepareSortKeyField(String store, KeyInformation.StoreRetriever storeRetriever)
             throws BackendException {
         if (!storesEdgeSortKey || storesWithSortKeyField.contains(store) || storesWithoutSortKeyField.contains(store)
@@ -923,41 +923,62 @@ public class ElasticSearchIndex implements IndexProvider {
 
     //Maps EDGE_SORT_KEY_FIELD in the store before the first document which carries it is written. Elasticsearch would
     //otherwise map it dynamically as a searchable text field, and an index created with an explicit mapping cannot
-    //change the field's type later. Where the mapping cannot hold the field, which JanusGraph may not change, the
-    //store's documents are written without it rather than rejected: the field only spares reads, and a hit without it
-    //is read as before
+    //change the field's type later. Where the mapping cannot hold the field, which JanusGraph may not change, or
+    //Elasticsearch doesn't map it, as for an instance whose user may not change mappings or an index at its limit of
+    //fields, the store's documents are written without it rather than rejected: the field only spares reads, and a
+    //hit without it is read as before. A failure which the instance reattempts is thrown instead, see unlessReattempted
     private void mapSortKeyField(String store) throws BackendException {
         final String indexStoreName = getIndexStoreName(store);
-        final String unusable;
+        IndexMapping mappings = null;
+        //Why the mapping could not be read or changed, which is logged with the warning as its cause
+        IOException failure = null;
         try {
-            final IndexMapping mappings = client.getMapping(indexStoreName, store);
-            final Object field = mappings == null || mappings.getProperties() == null
-                ? null : mappings.getProperties().get(EDGE_SORT_KEY_FIELD);
-            if (field != null) {
-                unusable = holdsSortKey(field) ? null : "maps it as " + field;
-            } else if (!useExternalMappings || allowMappingUpdate && mappings != null && mappings.isDynamic()) {
-                client.createMapping(indexStoreName, store, SORT_KEY_FIELD_MAPPING);
-                unusable = null;
-            } else if (mappings != null && !mappings.isDynamic() && !mappings.isStrict()) {
-                //A mapping which ignores the fields it does not have keeps the field in _source, unmapped, which is
-                //where a hit reads it from
-                unusable = null;
-            } else {
-                unusable = mappings == null ? "is missing" : "does not have it, and may not be updated";
-            }
+            mappings = client.getMapping(indexStoreName, store);
         } catch (final IOException e) {
-            throw convert(e);
+            failure = unlessReattempted(e);
+        }
+        final Object field = mappings == null || mappings.getProperties() == null
+            ? null : mappings.getProperties().get(EDGE_SORT_KEY_FIELD);
+        final String unusable;
+        if (field != null) {
+            unusable = holdsSortKey(field) ? null : "maps it as " + field;
+        } else if (!useExternalMappings || allowMappingUpdate && mappings != null && mappings.isDynamic()) {
+            try {
+                client.createMapping(indexStoreName, store, SORT_KEY_FIELD_MAPPING);
+                failure = null;
+            } catch (final IOException e) {
+                failure = unlessReattempted(e);
+            }
+            unusable = failure == null ? null : "could not be updated";
+        } else if (mappings != null && !mappings.isDynamic() && !mappings.isStrict()) {
+            //A mapping which ignores the fields it does not have keeps the field in _source, unmapped, which is
+            //where a hit reads it from
+            unusable = null;
+        } else {
+            unusable = mappings == null ? "is missing or could not be read"
+                : "does not have it, and may not be updated";
         }
         if (unusable == null) {
             storesWithSortKeyField.add(store);
-        } else {
-            storesWithoutSortKeyField.add(store);
+        } else if (storesWithoutSortKeyField.add(store)) {
+            //Once for the store, also where several writes decide it at a time
             log.warn("The mapping of Elasticsearch index '{}' {} for the field '{}', which "
                     + "index.[X].store-edge-sort-key writes, so its edge documents are written without the field, and "
-                    + "their edges read as before. "
-                    + "Map it as {\"type\":\"keyword\",\"index\":false,\"doc_values\":false} and restart to use it",
-                indexStoreName, unusable, EDGE_SORT_KEY_FIELD);
+                    + "their edges read as before. Restart to have the mapping looked at again, after mapping the "
+                    + "field as {\"type\":\"keyword\",\"index\":false,\"doc_values\":false} where JanusGraph may not",
+                indexStoreName, unusable, EDGE_SORT_KEY_FIELD, failure);
         }
+    }
+
+    //The failure to read or to change the mapping for EDGE_SORT_KEY_FIELD, unless it is one which the instance
+    //reattempts: that one is thrown as the failure of the write, which is reattempted with it and decides nothing
+    //about the store. Any other failure is none of the write, which none of the store's documents needs the field for
+    private IOException unlessReattempted(IOException failure) throws BackendException {
+        final BackendException converted = convert(failure);
+        if (converted instanceof TemporaryBackendException) {
+            throw converted;
+        }
+        return failure;
     }
 
     //Whether a field mapped this way holds the encoded sort key, a hex string read back from _source

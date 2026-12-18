@@ -40,9 +40,16 @@ public interface IndexProvider extends IndexInformation {
      */
     char REPLACEMENT_CHAR = '\u2022';
 
-    // Name of the retrieval-only field that holds the encoded sort-key values of an edge document. It is written
-    // only to edge indexes with index.[X].store-edge-sort-key enabled, and only by providers whose features report
-    // supportsEdgeSortKeyField(). It must not be searchable.
+    /**
+     * Name of the retrieval-only field that holds the encoded sort-key values of an edge document. It is written
+     * only to the stores of edge indexes with {@code index.[X].store-edge-sort-key} enabled, and only to providers
+     * whose features report {@link IndexFeatures#supportsEdgeSortKeyField()}.
+     * <p>
+     * The field is not a key of the index, so it is never passed to {@link #register}: such a provider gets its
+     * entries in {@link #mutate} and {@link #restore} among those of the index's keys, described by the
+     * {@link KeyInformation} of a single-valued string, and prepares its store for them itself. It returns the
+     * value with each hit of {@code queryHits}, and should not make the field searchable.
+     */
     String EDGE_SORT_KEY_FIELD = "jg_system____sortkey";
 
     static void checkKeyValidity(String key) {
@@ -132,14 +139,39 @@ public interface IndexProvider extends IndexInformation {
      */
     Stream<RawQuery.Result<String>> query(RawQuery query, KeyInformation.IndexRetriever information, BaseTransaction tx) throws BackendException;
 
-    // Like query(IndexQuery, ...), and also returns each document's EDGE_SORT_KEY_FIELD value when withSortKey is
-    // set. Providers that do not support that field return hits without it.
+    /**
+     * Executes the given query against the index like {@link #query(IndexQuery, KeyInformation.IndexRetriever, BaseTransaction)},
+     * and also returns the {@link #EDGE_SORT_KEY_FIELD} value of each matching document which has one when
+     * {@code withSortKey} is set. A provider which does not support that field returns the hits without it, as this
+     * default does.
+     *
+     * @param query Query to execute
+     * @param information Information on the keys used in the query accessible through {@link KeyInformation.IndexRetriever}.
+     * @param tx Enclosing transaction
+     * @param withSortKey Whether the hits should carry the sort-key field of their documents
+     * @return The hits of all matching documents, in the order of the ids {@code query} returns
+     * @throws org.janusgraph.diskstorage.BackendException
+     * @see IndexQuery
+     */
     default Stream<IndexHit> queryHits(IndexQuery query, KeyInformation.IndexRetriever information, BaseTransaction tx,
                                        boolean withSortKey) throws BackendException {
         return query(query, information, tx).map(id -> new IndexHit(id, null));
     }
 
-    // Like query(RawQuery, ...), and also returns each document's EDGE_SORT_KEY_FIELD value when withSortKey is set.
+    /**
+     * Executes the given raw query against the index like {@link #query(RawQuery, KeyInformation.IndexRetriever, BaseTransaction)},
+     * and also returns the {@link #EDGE_SORT_KEY_FIELD} value of each matching document which has one when
+     * {@code withSortKey} is set. A provider which does not support that field returns the hits without it, as this
+     * default does.
+     *
+     * @param query Query to execute
+     * @param information Information on the keys used in the query accessible through {@link KeyInformation.IndexRetriever}.
+     * @param tx Enclosing transaction
+     * @param withSortKey Whether the hits should carry the sort-key field of their documents
+     * @return Results objects for all matching documents (i.e. hit and score)
+     * @throws org.janusgraph.diskstorage.BackendException
+     * @see RawQuery
+     */
     default Stream<RawQuery.Result<IndexHit>> queryHits(RawQuery query, KeyInformation.IndexRetriever information,
                                                         BaseTransaction tx, boolean withSortKey) throws BackendException {
         return query(query, information, tx).map(r -> new RawQuery.Result<>(new IndexHit(r.getResult(), null), r.getScore()));

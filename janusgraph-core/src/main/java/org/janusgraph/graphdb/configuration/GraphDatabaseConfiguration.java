@@ -1233,9 +1233,11 @@ public class GraphDatabaseConfiguration {
     public static final ConfigOption<Boolean> INDEX_STORE_EDGE_SORT_KEY = new ConfigOption<>(INDEX_NS,"store-edge-sort-key",
             "Whether edge documents of this mixed index carry the encoded sort-key values of their edge in a " +
             "retrieval-only field, for edge labels with MULTI multiplicity and a sort key. Edges returned by the index " +
-            "are then read with a single column lookup instead of reading every edge of that label on the vertex. " +
-            "Supported by the Elasticsearch backend. Documents written before the option was enabled lack the field " +
-            "until they are reindexed, and are read as before.",
+            "are then read with a single column lookup each, instead of reading every edge of that label on the vertex, " +
+            "which a transaction does once for a vertex. That reads far less where a vertex has many more edges of the " +
+            "label than a query returns, and takes more storage requests where a query returns several edges of the " +
+            "same vertex. Supported by the Elasticsearch backend. Documents written before the option was enabled " +
+            "lack the field until they are reindexed, and are read as before.",
             ConfigOption.Type.MASKABLE, false);
 
     public static final ConfigNamespace INDEX_CDC_NS = new ConfigNamespace(INDEX_NS, "cdc",

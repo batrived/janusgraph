@@ -18,8 +18,10 @@ import com.google.common.base.Preconditions;
 
 import java.util.Objects;
 
-// A document matched by IndexProvider.queryHits: its id and, for an edge document, the value of
-// IndexProvider.EDGE_SORT_KEY_FIELD, or null when the document has none.
+/**
+ * A document matched by {@code IndexProvider.queryHits}: its id and, for an edge document, the value of
+ * {@link IndexProvider#EDGE_SORT_KEY_FIELD}, or null when the document has none or it was not asked for.
+ */
 public final class IndexHit {
 
     private final String id;

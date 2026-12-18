@@ -8903,12 +8903,16 @@ public abstract class JanusGraphIndexTest extends JanusGraphBaseTest {
         assumeTrue(supportsEdgeSortKeyField());
         makeSortKeyedEdgeSchema(Order.ASC, "version");
         addSortKeyedEdges(50);
+        String written = sortKeyIndexHits("needle").get(0).getSortKey();
+        assertNotNull(written);
 
         clopen(option(INDEX_STORE_EDGE_SORT_KEY, INDEX), false);
         tx.traversal().E().has("tag", "needle").next().property("version", 4242L);
         newTx();
 
         clopen(option(INDEX_STORE_EDGE_SORT_KEY, INDEX), true);
+        // the document still carries the sort key of the version which the edge no longer has
+        assertEquals(written, sortKeyIndexHits("needle").get(0).getSortKey());
         List<Edge> found = tx.traversal().E().has("tag", "needle").toList();
         assertEquals(1, found.size());
         assertEquals(4242L, (long) found.get(0).value("version"));
@@ -8933,11 +8937,13 @@ public abstract class JanusGraphIndexTest extends JanusGraphBaseTest {
         assertEquals(7L, (long) tx.traversal().E().has("tag", "reindexed").next().value("version"));
     }
 
-    // A hit of the mixed index carries its sort key, a hit of the composite one does not: the intersection of both
-    // finds the edge either way round
+    // A hit of the mixed index carries its sort key, a hit of the composite one does not. The ids of a query of both
+    // are read through the composite index and looked up among those of the mixed one, whose sort keys the edges are
+    // read with all the same
     @Test
     public void testMixedAndCompositeEdgeIndexIntersection() throws BackendException {
-        clopen(option(INDEX_STORE_EDGE_SORT_KEY, INDEX), true);
+        clopen(option(INDEX_STORE_EDGE_SORT_KEY, INDEX), true, option(BASIC_METRICS), true,
+            option(METRICS_MERGE_STORES), false);
         assumeTrue(supportsEdgeSortKeyField());
         PropertyKey kind = mgmt.makePropertyKey("kind").dataType(String.class).cardinality(Cardinality.SINGLE).make();
         mgmt.buildIndex("callsByKind", Edge.class).addKey(kind).buildCompositeIndex();
@@ -8951,6 +8957,32 @@ public abstract class JanusGraphIndexTest extends JanusGraphBaseTest {
         assertEquals(5, tx.traversal().E().has("tag", "even").has("kind", "quad").count().next());
         assertEquals(5, tx.traversal().E().has("kind", "quad").has("tag", "even").count().next());
         assertEquals(0, tx.traversal().E().has("tag", "odd").has("kind", "quad").count().next());
+        // one column for each of the five edges, rather than the twenty edges of their vertex
+        assertEquals(5, edgestoreEntriesRead("mixedAndCompositeSortKey",
+            t -> t.traversal().E().has("tag", "even").has("kind", "quad").toList()));
+    }
+
+    // The hits of two mixed indexes carry their sort keys both: the ids which are read through the one are found
+    // among the ids of the other, which are compared without them
+    @Test
+    public void testMixedAndMixedEdgeIndexIntersection() throws BackendException {
+        clopen(option(INDEX_STORE_EDGE_SORT_KEY, INDEX), true, option(BASIC_METRICS), true,
+            option(METRICS_MERGE_STORES), false);
+        assumeTrue(supportsEdgeSortKeyField());
+        PropertyKey kind = mgmt.makePropertyKey("kind").dataType(String.class).cardinality(Cardinality.SINGLE).make();
+        mgmt.buildIndex("callsByKind", Edge.class).addKey(kind, getStringMapping()).buildMixedIndex(INDEX);
+        makeSortKeyedEdgeSchema(Order.DESC, "version");
+        JanusGraphVertex source = tx.addVertex();
+        for (int i = 0; i < 20; i++) {
+            source.addEdge(SORT_KEY_LABEL, tx.addVertex(), "version", (long) i, "tag", i % 2 == 0 ? "even" : "odd",
+                "kind", i % 3 == 0 ? "third" : "other");
+        }
+        newTx();
+        // ten edges are even and seven are thirds, of which four are both
+        assertEquals(4, tx.traversal().E().has("tag", "even").has("kind", "third").count().next());
+        assertEquals(3, tx.traversal().E().has("tag", "odd").has("kind", "third").count().next());
+        assertEquals(4, edgestoreEntriesRead("mixedAndMixedSortKey",
+            t -> t.traversal().E().has("tag", "even").has("kind", "third").toList()));
     }
 
     @Test
